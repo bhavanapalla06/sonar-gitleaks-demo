@@ -30,7 +30,7 @@ public class UserService {
             throw new InvalidUserException("Email is already registered");
         }
         long id = idSequence.incrementAndGet();
-        User user = new User(id, name.trim(), normalisedEmail);
+        User user = new User(id, name, normalisedEmail);
         users.put(id, user);
         return user;
     }
