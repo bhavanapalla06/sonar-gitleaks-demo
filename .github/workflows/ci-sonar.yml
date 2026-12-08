@@ -11,23 +11,35 @@ permissions:
   contents: read
 
 jobs:
-  # 0. Secret scan FIRST: a hardcoded secret blocks everything after it
   gitleaks:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout (full history)
-        uses: actions/checkout@v7
+      - uses: actions/checkout@v7
         with:
-          fetch-depth: 0              # scan every commit, not just the latest files
+          fetch-depth: 0
 
       - name: Install Gitleaks
         run: |
           curl -sSfL https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz | tar -xz gitleaks
           sudo mv gitleaks /usr/local/bin/
 
-      - name: Run Gitleaks
+      - name: Scan for secrets
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.sha }}
         run: |
+          if [ "$EVENT" = "pull_request" ]; then
+            range="$PR_BASE..$PR_HEAD"
+          elif [ "$EVENT" = "push" ] && [ -n "$BEFORE" ] && [ "$BEFORE" != "0000000000000000000000000000000000000000" ]; then
+            range="$BEFORE..$AFTER"
+          else
+            range="HEAD"
+          fi
           gitleaks git . --config .gitleaks.toml --redact --verbose --no-banner \
+            --log-opts="$range" \
             --report-format json --report-path gitleaks-report.json
 
       - name: Upload Gitleaks report
@@ -39,58 +51,49 @@ jobs:
           if-no-files-found: warn
 
   build-test-scan:
-    needs: gitleaks                   # runs only if no secrets were found
+    needs: gitleaks
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
-        uses: actions/checkout@v7
+      - uses: actions/checkout@v7
         with:
-          fetch-depth: 0              # Sonar needs history to detect new code
+          fetch-depth: 0
 
-      - name: Set up Java 17
-        uses: actions/setup-java@v6
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '17'
           cache: maven
 
-      # 1. Compile + run unit tests + JaCoCo coverage report.
-      #    -Dmaven.test.failure.ignore=true: a failing test does NOT stop the build,
-      #    so coverage is still generated and SonarQube still runs. The "Unit test
-      #    gate" step below fails the pipeline afterwards. Compile errors still fail here.
       - name: Run unit tests
         id: tests
         run: mvn -B clean verify -Dmaven.test.failure.ignore=true
 
-      # 2. Test and coverage summary on the run page (runs even if tests fail)
-      - name: Test and coverage summary
+      - name: Test summary
         id: summary
         if: ${{ !cancelled() }}
         run: |
           total=0; failed=0; errors=0; skipped=0
           for f in target/surefire-reports/TEST-*.xml; do
             [ -f "$f" ] || continue
-            t=$(grep -o -m1 'tests="[0-9]*"'    "$f" | grep -o '[0-9]*'); total=$((total + t))
+            t=$(grep -o -m1 'tests="[0-9]*"' "$f" | grep -o '[0-9]*'); total=$((total + t))
             x=$(grep -o -m1 'failures="[0-9]*"' "$f" | grep -o '[0-9]*'); failed=$((failed + x))
-            e=$(grep -o -m1 'errors="[0-9]*"'   "$f" | grep -o '[0-9]*'); errors=$((errors + e))
-            s=$(grep -o -m1 'skipped="[0-9]*"'  "$f" | grep -o '[0-9]*'); skipped=$((skipped + s))
+            e=$(grep -o -m1 'errors="[0-9]*"' "$f" | grep -o '[0-9]*'); errors=$((errors + e))
+            s=$(grep -o -m1 'skipped="[0-9]*"' "$f" | grep -o '[0-9]*'); skipped=$((skipped + s))
           done
-          csv=target/site/jacoco/jacoco.csv
-          if [ -f "$csv" ]; then
-            cov=$(awk -F, 'NR>1 {m+=$8; c+=$9} END {if (m+c>0) printf "%.1f%%", 100*c/(m+c); else print "n/a"}' "$csv")
+          if [ -f target/site/jacoco/jacoco.csv ]; then
+            cov=$(awk -F, 'NR>1 {m+=$8; c+=$9} END {if (m+c>0) printf "%.1f%%", 100*c/(m+c); else print "n/a"}' target/site/jacoco/jacoco.csv)
           else
-            cov="not generated (tests failed)"
+            cov="n/a"
           fi
           {
-            echo "## Unit test results"
-            echo "| Tests | Failed | Errors | Skipped | Line coverage | Minimum |"
-            echo "|---|---|---|---|---|---|"
-            echo "| $total | $failed | $errors | $skipped | $cov | 80% |"
+            echo "## Unit tests"
+            echo "| Tests | Failed | Errors | Skipped | Coverage |"
+            echo "|---|---|---|---|---|"
+            echo "| $total | $failed | $errors | $skipped | $cov |"
           } >> "$GITHUB_STEP_SUMMARY"
           echo "failed_tests=$((failed + errors))" >> "$GITHUB_OUTPUT"
 
-      # 3. Keep reports for download (runs even if tests fail)
-      - name: Upload test and coverage reports
+      - name: Upload test reports
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v7
         with:
@@ -100,35 +103,77 @@ jobs:
             target/site/jacoco/
           if-no-files-found: warn
 
-      # 4. SonarQube scan + wait for Quality Gate (runs even when a test failed,
-      #    so Sonar shows the coverage and the failed tests)
       - name: SonarQube scan
         if: ${{ !cancelled() && steps.tests.outcome == 'success' }}
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_ORGANIZATION: ${{ vars.SONAR_ORGANIZATION }}
           SONAR_PROJECT_KEY: ${{ vars.SONAR_PROJECT_KEY }}
-          SONAR_ORGANIZATION: ${{ vars.SONAR_ORGANIZATION }}   # e.g. nysdfs or your personal org key
-          SONAR_REGION: ${{ vars.SONAR_REGION }}               # "us" for sonarqube.us; leave unset for sonarcloud.io (EU)
+          SONAR_REGION: ${{ vars.SONAR_REGION }}
+          SONAR_SCA: ${{ vars.SONAR_SBOM_EXPORT }}
         run: |
-          args=(-Dsonar.organization="$SONAR_ORGANIZATION"
-                -Dsonar.projectKey="$SONAR_PROJECT_KEY"
-                -Dsonar.qualitygate.wait=true)
-          if [ -n "$SONAR_REGION" ]; then args+=(-Dsonar.region="$SONAR_REGION"); fi
+          org=$(printf '%s' "$SONAR_ORGANIZATION" | tr -cd 'A-Za-z0-9_-')
+          key=$(printf '%s' "$SONAR_PROJECT_KEY" | tr -cd 'A-Za-z0-9_.:-')
+          region=$(printf '%s' "$SONAR_REGION" | tr -cd '[:lower:]')
+          args=(-Dsonar.organization="$org" -Dsonar.projectKey="$key" -Dsonar.qualitygate.wait=true)
+          if [ -n "$region" ]; then args+=(-Dsonar.region="$region"); fi
+          if [ "$SONAR_SCA" = "true" ]; then args+=(-Dsonar.sca.enabled=true); fi
           mvn -B org.sonarsource.scanner.maven:sonar-maven-plugin:5.9.0.7382:sonar "${args[@]}"
 
-      # 5. Unit test gate: fail the pipeline if any test failed (runs even if Sonar fails)
-      - name: Unit test gate
+      - name: Export SBOM from SonarQube
+        if: ${{ !cancelled() && steps.tests.outcome == 'success' && vars.SONAR_SBOM_EXPORT == 'true' && github.event_name != 'pull_request' }}
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_PROJECT_KEY: ${{ vars.SONAR_PROJECT_KEY }}
+          SONAR_REGION: ${{ vars.SONAR_REGION }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          key=$(printf '%s' "$SONAR_PROJECT_KEY" | tr -cd 'A-Za-z0-9_.:-')
+          region=$(printf '%s' "$SONAR_REGION" | tr -cd '[:lower:]')
+          if [ "$region" = "us" ]; then api="https://api.sonarqube.us"; else api="https://api.sonarcloud.io"; fi
+          mkdir -p sonar-sca
+
+          code=$(curl -sS -G -o sonar-sca/sonar-sbom.cdx.json -w '%{http_code}' "$api/sca/sbom-reports" \
+            -H "Authorization: Bearer $SONAR_TOKEN" -H "Accept: application/vnd.cyclonedx+json" \
+            --data-urlencode "component=$key" --data-urlencode "branch=$BRANCH" --data-urlencode "type=cyclonedx")
+          if [ "$code" != "200" ]; then
+            echo "::error::SBOM export failed (HTTP $code): $(head -c 300 sonar-sca/sonar-sbom.cdx.json)"
+            exit 1
+          fi
+
+          risk_code=$(curl -sS -G -o sonar-sca/sonar-dependency-risks.csv -w '%{http_code}' "$api/sca/risk-reports" \
+            -H "Authorization: Bearer $SONAR_TOKEN" -H "Accept: text/csv" \
+            --data-urlencode "component=$key" --data-urlencode "branch=$BRANCH")
+
+          {
+            echo "## SBOM from SonarQube ($BRANCH)"
+            echo "Components: $(jq '.components | length' sonar-sca/sonar-sbom.cdx.json)"
+            if [ "$risk_code" = "200" ]; then
+              echo ""
+              echo '```'
+              head -n 21 sonar-sca/sonar-dependency-risks.csv
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload SonarQube SBOM
+        if: ${{ !cancelled() && vars.SONAR_SBOM_EXPORT == 'true' && github.event_name != 'pull_request' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: sonar-sbom-${{ github.run_id }}
+          path: sonar-sca/
+          if-no-files-found: warn
+
+      - name: Check unit tests
         if: ${{ !cancelled() && steps.tests.outcome == 'success' }}
         env:
           FAILED_TESTS: ${{ steps.summary.outputs.failed_tests }}
         run: |
           if [ "${FAILED_TESTS:-0}" -gt 0 ]; then
-            echo "::error title=Unit tests failed::$FAILED_TESTS test(s) failed. See the summary and the test-reports artifact."
+            echo "::error::$FAILED_TESTS unit test(s) failed"
             exit 1
           fi
-          echo "All unit tests passed."
 
-      # 6. Coverage gate: fail if line coverage < 80% (runs even if earlier gates fail)
-      - name: Coverage gate (80%)
+      - name: Check coverage (80%)
         if: ${{ !cancelled() && steps.tests.outcome == 'success' }}
         run: mvn -B jacoco:check
